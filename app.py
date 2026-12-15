@@ -1,21 +1,23 @@
 """
-Hand Gesture Digit Detector — Streamlit App
-Menggunakan YOLOv8 custom model untuk mendeteksi angka (0–5) dari gesture tangan.
+Hand Gesture Digit Detector — Streamlit Cloud Ready
+Menggunakan YOLOv8 custom model + streamlit-webrtc untuk deteksi real-time di browser.
 
-Jalankan:
+Jalankan lokal:
     streamlit run app.py
 """
 
+import av
 import cv2
 import time
+import threading
 import numpy as np
 import streamlit as st
 from ultralytics import YOLO
+from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, WebRtcMode
 
 # ── Konfigurasi ──────────────────────────────────────────────────────────────
-MODEL_PATH     = r"runs/hand_gesture/weights/best.pt"
+MODEL_PATH     = "runs/hand_gesture/weights/best.pt"
 CONF_THRESHOLD = 0.5
-CAMERA_INDEX   = 0
 
 # Label dan emoji per angka
 DIGIT_INFO = {
@@ -54,8 +56,7 @@ with st.sidebar:
         "Confidence threshold", 0.10, 0.95, CONF_THRESHOLD, 0.05,
         help="Turunkan jika deteksi terlalu sedikit, naikkan jika terlalu banyak false positive."
     )
-    camera_idx = st.number_input("Index kamera", min_value=0, max_value=5, value=CAMERA_INDEX, step=1)
-    run_camera  = st.toggle("▶ Aktifkan Kamera", value=False)
+    mirror_cam = st.checkbox("Mirror kamera (Horizontal)", value=True)
     st.divider()
     st.markdown("**Kelas yang dideteksi:**")
     for digit, info in DIGIT_INFO.items():
@@ -68,15 +69,8 @@ def load_model(path: str) -> YOLO:
 
 model = load_model(MODEL_PATH)
 
-# ── Layout utama ─────────────────────────────────────────────────────────────
-camera_placeholder = st.empty()          # frame kamera
-st.divider()
-status_placeholder  = st.empty()          # teks status besar
-card_placeholder    = st.empty()          # kartu info deteksi
-metrics_placeholder = st.empty()          # FPS + jumlah deteksi
-
-# ── Fungsi helper ─────────────────────────────────────────────────────────────
-def draw_boxes(frame: np.ndarray, results) -> tuple[np.ndarray, list[dict]]:
+# ── Fungsi helper gambar bounding box ─────────────────────────────────────────
+def draw_boxes(frame: np.ndarray, results, conf_thresh: float) -> tuple[np.ndarray, list[dict]]:
     """Gambar bounding box + label pada frame, kembalikan annotated + list deteksi."""
     annotated  = frame.copy()
     detections = []
@@ -85,8 +79,8 @@ def draw_boxes(frame: np.ndarray, results) -> tuple[np.ndarray, list[dict]]:
         if result.boxes is None:
             continue
         for box in result.boxes:
-            conf   = float(box.conf[0])
-            if conf < conf_slider:
+            conf = float(box.conf[0])
+            if conf < conf_thresh:
                 continue
             cls_id = int(box.cls[0])
             x1, y1, x2, y2 = map(int, box.xyxy[0])
@@ -110,123 +104,123 @@ def draw_boxes(frame: np.ndarray, results) -> tuple[np.ndarray, list[dict]]:
 
     return annotated, detections
 
+# ── Video Processor untuk WebRTC ──────────────────────────────────────────────
+class HandGestureProcessor(VideoProcessorBase):
+    def __init__(self) -> None:
+        self.conf_thresh = CONF_THRESHOLD
+        self.mirror = True
+        self.lock = threading.Lock()
+        self.latest_detections: list[dict] = []
+        self.fps = 0.0
+        self._fps_time = time.time()
+        self._frame_count = 0
 
-def render_digit_card(detections: list[dict]) -> None:
-    """Render kartu info di bawah kamera sesuai angka yang terdeteksi."""
-    if not detections:
-        card_placeholder.info("👋 Tunjukkan tangan ke kamera…")
-        return
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        img = frame.to_ndarray(format="bgr24")
 
-    # Ambil deteksi dengan confidence tertinggi
-    best = max(detections, key=lambda d: d["conf"])
-    digit = best["label"]
-    info  = DIGIT_INFO.get(digit, {"emoji": "❓", "label": digit, "color": "#64748b"})
+        if self.mirror:
+            img = cv2.flip(img, 1)
 
-    card_placeholder.markdown(
-        f"""
-        <div style="
-            background: {info['color']}18;
-            border: 2px solid {info['color']};
-            border-radius: 16px;
-            padding: 24px 32px;
-            text-align: center;
-            margin: 8px 0;
-        ">
-            <div style="font-size: 72px; line-height: 1;">{info['emoji']}</div>
-            <div style="font-size: 48px; font-weight: 800; color: {info['color']}; margin: 8px 0;">
-                {digit}
-            </div>
-            <div style="font-size: 22px; color: #475569; font-weight: 500;">
-                {info['label']}
-            </div>
-            <div style="font-size: 14px; color: #94a3b8; margin-top: 8px;">
-                confidence: {best['conf']:.1%}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # Jika ada lebih dari satu deteksi, tampilkan semua di bawah
-    if len(detections) > 1:
-        others = detections[:]  # tampilkan semua termasuk best
-        cols = status_placeholder.columns(min(len(others), 5))
-        for col, d in zip(cols, others):
-            di = DIGIT_INFO.get(d["label"], {"emoji": "❓", "label": d["label"], "color": "#64748b"})
-            col.markdown(
-                f"<div style='text-align:center; font-size:28px'>{di['emoji']}</div>"
-                f"<div style='text-align:center; font-weight:700; color:{di['color']}'>{d['label']}</div>"
-                f"<div style='text-align:center; font-size:12px; color:#94a3b8'>{d['conf']:.0%}</div>",
-                unsafe_allow_html=True,
-            )
-    else:
-        status_placeholder.empty()
-
-
-# ── Loop kamera ───────────────────────────────────────────────────────────────
-if not run_camera:
-    camera_placeholder.info("👈 Aktifkan kamera dari sidebar untuk memulai deteksi.")
-    card_placeholder.empty()
-    metrics_placeholder.empty()
-    st.stop()
-
-cap = cv2.VideoCapture(int(camera_idx))
-cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-
-if not cap.isOpened():
-    st.error(f"❌ Tidak dapat membuka kamera index {camera_idx}. Coba ubah index di sidebar.")
-    st.stop()
-
-fps_time    = time.time()
-frame_count = 0
-fps         = 0.0
-
-try:
-    while run_camera:
-        ret, frame = cap.read()
-        if not ret:
-            st.error("❌ Gagal membaca frame dari kamera.")
-            break
-
-        frame = cv2.flip(frame, 1)  # mirror horizontal
-
-        # Inferensi
-        results    = model.predict(frame, conf=conf_slider, verbose=False)
-        annotated, detections = draw_boxes(frame, results)
+        # Inferensi YOLOv8
+        results = model.predict(img, conf=self.conf_thresh, verbose=False)
+        annotated, detections = draw_boxes(img, results, self.conf_thresh)
 
         # Hitung FPS
-        frame_count += 1
-        elapsed = time.time() - fps_time
+        self._frame_count += 1
+        elapsed = time.time() - self._fps_time
         if elapsed >= 1.0:
-            fps         = frame_count / elapsed
-            fps_time    = time.time()
-            frame_count = 0
+            self.fps = self._frame_count / elapsed
+            self._fps_time = time.time()
+            self._frame_count = 0
 
-        # Overlay FPS
+        # Overlay FPS pada video
         cv2.putText(
-            annotated, f"FPS {fps:.1f}",
+            annotated, f"FPS {self.fps:.1f}",
             (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
             (0, 230, 0), 2, cv2.LINE_AA,
         )
 
-        # Tampilkan frame (BGR → RGB)
-        camera_placeholder.image(
-            cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
-            channels="RGB",
-            use_container_width=True,
+        # Simpan hasil terbaru secara thread-safe untuk UI kartu di bawah video
+        with self.lock:
+            self.latest_detections = detections
+
+        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
+
+# ── Streamer Kamera Browser ───────────────────────────────────────────────────
+ctx = webrtc_streamer(
+    key="hand-gesture-detector",
+    mode=WebRtcMode.SENDRECV,
+    video_processor_factory=HandGestureProcessor,
+    media_stream_constraints={"video": {"width": 640, "height": 480}, "audio": False},
+    rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+    async_processing=True,
+)
+
+# Sinkronkan perubahan slider sidebar ke processor secara real-time
+if ctx.video_processor:
+    ctx.video_processor.conf_thresh = conf_slider
+    ctx.video_processor.mirror = mirror_cam
+
+st.divider()
+
+# ── Komponen UI Kartu & Metrics (Auto-refresh tiap 0.3 detik saat aktif) ──────
+@st.fragment(run_every=0.3)
+def render_live_results():
+    if not ctx.state.playing or not ctx.video_processor:
+        st.info("👆 Klik tombol **START** di atas dan izinkan akses kamera browser.")
+        return
+
+    with ctx.video_processor.lock:
+        detections = list(ctx.video_processor.latest_detections)
+        current_fps = ctx.video_processor.fps
+
+    if not detections:
+        st.info("👋 Tunjukkan tangan ke kamera…")
+    else:
+        best = max(detections, key=lambda d: d["conf"])
+        digit = best["label"]
+        info  = DIGIT_INFO.get(digit, {"emoji": "❓", "label": digit, "color": "#64748b"})
+
+        st.markdown(
+            f"""
+            <div style="
+                background: {info['color']}18;
+                border: 2px solid {info['color']};
+                border-radius: 16px;
+                padding: 24px 32px;
+                text-align: center;
+                margin: 8px 0;
+            ">
+                <div style="font-size: 72px; line-height: 1;">{info['emoji']}</div>
+                <div style="font-size: 48px; font-weight: 800; color: {info['color']}; margin: 8px 0;">
+                    {digit}
+                </div>
+                <div style="font-size: 22px; color: #475569; font-weight: 500;">
+                    {info['label']}
+                </div>
+                <div style="font-size: 14px; color: #94a3b8; margin-top: 8px;">
+                    confidence: {best['conf']:.1%}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
 
-        # Render kartu digit
-        render_digit_card(detections)
+        if len(detections) > 1:
+            cols = st.columns(min(len(detections), 5))
+            for col, d in zip(cols, detections):
+                di = DIGIT_INFO.get(d["label"], {"emoji": "❓", "label": d["label"], "color": "#64748b"})
+                col.markdown(
+                    f"<div style='text-align:center; font-size:28px'>{di['emoji']}</div>"
+                    f"<div style='text-align:center; font-weight:700; color:{di['color']}'>{d['label']}</div>"
+                    f"<div style='text-align:center; font-size:12px; color:#94a3b8'>{d['conf']:.0%}</div>",
+                    unsafe_allow_html=True,
+                )
 
-        # Metrics bawah
-        det_count = len(detections)
-        metrics_placeholder.markdown(
-            f"**FPS:** `{fps:.1f}` &nbsp;|&nbsp; "
-            f"**Deteksi:** `{det_count}` objek &nbsp;|&nbsp; "
-            f"**Threshold:** `{conf_slider:.0%}`"
-        )
+    st.markdown(
+        f"**FPS:** `{current_fps:.1f}` &nbsp;|&nbsp; "
+        f"**Deteksi:** `{len(detections)}` objek &nbsp;|&nbsp; "
+        f"**Threshold:** `{conf_slider:.0%}`"
+    )
 
-finally:
-    cap.release()
+render_live_results()
