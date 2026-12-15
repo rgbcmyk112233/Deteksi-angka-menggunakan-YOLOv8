@@ -1,11 +1,12 @@
 """
-Hand Gesture Digit Detector — Streamlit Cloud Ready
-Menggunakan YOLOv8 custom model + streamlit-webrtc untuk deteksi real-time di browser.
+Hand Gesture Digit Detector — Streamlit Cloud & Local Ready
+Menggunakan YOLOv8 custom model + streamlit-webrtc dengan konfigurasi STUN/TURN.
 
 Jalankan lokal:
     streamlit run app.py
 """
 
+import os
 import av
 import cv2
 import time
@@ -38,6 +39,35 @@ BOX_COLORS = {
     4: (239,  68,  68),
     5: (139,  92, 246),
 }
+
+# ── Konfigurasi STUN & TURN Server (Anti Stuck Koneksi) ──────────────────────
+def get_rtc_configuration() -> dict:
+    ice_servers = [
+        {"urls": ["stun:stun.l.google.com:19302"]},
+        {"urls": ["stun:stun1.l.google.com:19302"]},
+        {"urls": ["stun:stun2.l.google.com:19302"]},
+        {"urls": ["stun:stun.relay.metered.ca:80"]},
+    ]
+
+    # Otomatis baca kredensial TURN dari Streamlit Secrets jika sudah diatur
+    turn_username = st.secrets.get("TURN_USERNAME", os.getenv("TURN_USERNAME", ""))
+    turn_credential = st.secrets.get("TURN_CREDENTIAL", os.getenv("TURN_CREDENTIAL", ""))
+
+    if turn_username and turn_credential:
+        ice_servers.append(
+            {
+                "urls": [
+                    "turn:a.relay.metered.ca:80",
+                    "turn:a.relay.metered.ca:80?transport=tcp",
+                    "turn:a.relay.metered.ca:443",
+                    "turn:a.relay.metered.ca:443?transport=tcp",
+                ],
+                "username": turn_username,
+                "credential": turn_credential,
+            }
+        )
+
+    return {"iceServers": ice_servers}
 
 # ── Halaman Streamlit ─────────────────────────────────────────────────────────
 st.set_page_config(
@@ -152,7 +182,7 @@ ctx = webrtc_streamer(
     mode=WebRtcMode.SENDRECV,
     video_processor_factory=HandGestureProcessor,
     media_stream_constraints={"video": {"width": 640, "height": 480}, "audio": False},
-    rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+    rtc_configuration=get_rtc_configuration(),
     async_processing=True,
 )
 
